@@ -1,0 +1,6 @@
+// for each data file: "test/workdir/foreach_*.yaml" output file: "{{ if not $.skip }}test/workdir/foreach_{{ $.name }}.txt{{ end }}"
+static line
+// file template: data file: "{{data file}}" template file: "test/workdir/foreach.template"
+middle line
+// file template: data file: "{{data file}}" template file: "test/workdir/foreach.template"
+end line

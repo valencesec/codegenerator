@@ -22,6 +22,21 @@ var fileTemplateRegex = regexp.MustCompile(`\/\/ file template: data file: "(.*)
 var globalDataRegex = regexp.MustCompile(`(\/\/|#) global data file: "(.*)" *\r?\n`)
 var inlineDataRegex = regexp.MustCompile(`# inline data for template: template file: "(.*)" *\r?\n`)
 
+// forEachDataFileRegex matches the per-data-file output directive:
+//
+//	// for each data file: "<glob>" output file: "<go-template path>"
+//
+// It is recognised only in the file passed to SingleFile. The glob is relative to the
+// current working directory. For every yaml file matched, the output path is rendered as a
+// Go template (with AuxilirayFunctions) against that yaml's own data, relative to the cwd,
+// and the rest of the file (the directive line removed) is processed with every literal
+// "{{data file}}" replaced by that yaml's path. A rendered path that is blank after
+// trimming whitespace skips that yaml. The default output (the file name minus its
+// extension) is not written when the directive is present.
+var forEachDataFileRegex = regexp.MustCompile(`\/\/ for each data file: "(.*)" output file: "(.*)" *\r?\n`)
+
+const dataFilePlaceholder = "{{data file}}"
+
 func ScanFolder(rootFolder string, extension string) error {
 	return filepath.WalkDir(rootFolder, func(filename string, d os.DirEntry, err error) error {
 		base := filepath.Base(filename)
@@ -42,6 +57,63 @@ func SingleFile(inFilename string, outFilename string) error {
 	if err != nil {
 		return err
 	}
+	match := forEachDataFileRegex.FindSubmatchIndex(contentsBytes)
+	if len(match) == 0 {
+		contentsBytes, err = processContents(inFilename, contentsBytes)
+		if err != nil {
+			return err
+		}
+		return writeOutput(outFilename, contentsBytes)
+	}
+	globExpression := string(contentsBytes[match[2]:match[3]])
+	outputPathTemplate := string(contentsBytes[match[4]:match[5]])
+	body := append(append([]byte{}, contentsBytes[:match[0]]...), contentsBytes[match[1]:]...)
+	dataFilenames, err := filepath.Glob(globExpression)
+	if err != nil {
+		log.Printf("While attempting to glob expression %s out of %s at position %d", globExpression, inFilename, match[0])
+		return err
+	}
+	parsedPath, err := template.New(fmt.Sprintf("%s:%d", inFilename, match[0])).Funcs(AuxilirayFunctions()).Parse(outputPathTemplate)
+	if err != nil {
+		log.Printf("While attempting to parse output file %s out of %s at position %d", outputPathTemplate, inFilename, match[0])
+		return err
+	}
+	for _, dataFilename := range dataFilenames {
+		dataContents, err := os.ReadFile(dataFilename)
+		if err != nil {
+			return err
+		}
+		var data map[any]interface{}
+		err = yaml.Unmarshal(dataContents, &data)
+		if err != nil {
+			return err
+		}
+		pathBuffer := bytes.Buffer{}
+		err = parsedPath.Execute(&pathBuffer, data)
+		if err != nil {
+			return err
+		}
+		target := strings.TrimSpace(pathBuffer.String())
+		if target == "" {
+			log.Println("Skipping data file", dataFilename, "(blank output file)")
+			continue
+		}
+		log.Println("Generating ", target, " from data file ", dataFilename)
+		// Fresh copy per data file: the processing loops write into the backing array.
+		fresh := bytes.ReplaceAll(body, []byte(dataFilePlaceholder), []byte(dataFilename))
+		fresh, err = processContents(inFilename, fresh)
+		if err != nil {
+			return err
+		}
+		err = writeOutput(target, fresh)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func processContents(inFilename string, contentsBytes []byte) ([]byte, error) {
 	globalData := make(map[any]any)
 	for {
 		match := globalDataRegex.FindSubmatchIndex(contentsBytes)
@@ -56,19 +128,19 @@ func SingleFile(inFilename string, outFilename string) error {
 		dataFilenames, err := filepath.Glob(dataFilenameGlobExpression)
 		if err != nil {
 			log.Printf("While attempting to glob expression %s out of %s at position %d", dataFilenameGlobExpression, inFilename, match[0])
-			return err
+			return nil, err
 		}
 
 		for _, dataFilename := range dataFilenames {
 			log.Println("Reading global data file", dataFilename)
 			dataContents, err := os.ReadFile(dataFilename)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			var data map[any]interface{}
 			err = yaml.Unmarshal(dataContents, &data)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			maps.Copy(globalData, data)
 		}
@@ -82,18 +154,18 @@ func SingleFile(inFilename string, outFilename string) error {
 		dataFilenames, err := filepath.Glob(dataFilenameGlobExpression)
 		if err != nil {
 			log.Printf("While attempting to glob expression %s out of %s at position %d", dataFilenameGlobExpression, inFilename, match[0])
-			return err
+			return nil, err
 		}
 		templateFilename := string(contentsBytes[match[4]:match[5]])
 		templateContents, err := os.ReadFile(templateFilename)
 		if err != nil {
 			log.Printf("While attempting to read template %s out of %s at position %d, template contents %s", templateFilename, inFilename, match[0], templateContents)
-			return err
+			return nil, err
 		}
 		parsedTemplate, err := template.New(fmt.Sprintf("%s:%d", inFilename, match[0])).Funcs(AuxilirayFunctions()).Parse(string(templateContents))
 		if err != nil {
 			log.Printf("While attempting to parse %s at position %d, template contents %s", inFilename, match[0], templateContents)
-			return err
+			return nil, err
 		}
 		outputBuffer := bytes.Buffer{}
 		outputWriter := bufio.NewWriter(&outputBuffer)
@@ -101,19 +173,19 @@ func SingleFile(inFilename string, outFilename string) error {
 			log.Println("Generating using data file", dataFilename)
 			dataContents, err := os.ReadFile(dataFilename)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			var data map[any]interface{}
 			err = yaml.Unmarshal(dataContents, &data)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			finalData := map[any]interface{}{}
 			maps.Copy(finalData, globalData)
 			maps.Copy(finalData, data)
 			err = parsedTemplate.Execute(outputWriter, finalData)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			outputWriter.Flush()
 		}
@@ -131,16 +203,16 @@ func SingleFile(inFilename string, outFilename string) error {
 		parsedTemplate, err := template.New(fmt.Sprintf("%s:%d", inFilename, match[0])).Funcs(AuxilirayFunctions()).Parse(templateContents)
 		if err != nil {
 			log.Printf("While attempting to parse %s at position %d, template contents %s", inFilename, match[0], templateContents)
-			return err
+			return nil, err
 		}
 		dataContents, err := os.ReadFile(dataFilename)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		var data map[any]interface{}
 		err = yaml.Unmarshal(dataContents, &data)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		outputBuffer := bytes.Buffer{}
 		outputWriter := bufio.NewWriter(&outputBuffer)
@@ -149,7 +221,7 @@ func SingleFile(inFilename string, outFilename string) error {
 		maps.Copy(finalData, data)
 		err = parsedTemplate.Execute(outputWriter, finalData)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		outputWriter.Flush()
 		upToCommand := contentsBytes[:match[0]]
@@ -162,17 +234,17 @@ func SingleFile(inFilename string, outFilename string) error {
 		templateContents, err := os.ReadFile(templateFilename)
 		if err != nil {
 			log.Printf("While attempting to read template2 %s out of %s at position %d, template contents %s", templateFilename, inFilename, match[0], templateContents)
-			return err
+			return nil, err
 		}
 		parsedTemplate, err := template.New(fmt.Sprintf("%s:%d", inFilename, match[0])).Funcs(AuxilirayFunctions()).Parse(string(templateContents))
 		if err != nil {
 			log.Printf("While attempting to parse %s at position %d, template contents %s", inFilename, match[0], templateContents)
-			return err
+			return nil, err
 		}
 		var data map[any]interface{}
 		err = yaml.Unmarshal(contentsBytes, &data)
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 		outputBuffer := bytes.Buffer{}
@@ -182,12 +254,16 @@ func SingleFile(inFilename string, outFilename string) error {
 		maps.Copy(finalData, data)
 		err = parsedTemplate.Execute(outputWriter, finalData)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		outputWriter.Flush()
 		contentsBytes = outputBuffer.Bytes()
 	}
-	err = os.WriteFile(outFilename, contentsBytes, 0644)
+	return contentsBytes, nil
+}
+
+func writeOutput(outFilename string, contentsBytes []byte) error {
+	err := os.WriteFile(outFilename, contentsBytes, 0644)
 	if err != nil {
 		return err
 	}

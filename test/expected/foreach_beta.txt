@@ -1,0 +1,5 @@
+static line
+name is beta
+middle line
+name is beta
+end line
