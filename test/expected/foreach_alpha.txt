@@ -1,0 +1,5 @@
+static line
+name is alpha
+middle line
+name is alpha
+end line
